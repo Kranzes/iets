@@ -16,12 +16,10 @@ use super::build_proto::__buffa::view::oneof::build_finished::Outcome as Outcome
 use super::build_proto::__buffa::view::oneof::build_response::Message as RespMsgView;
 use super::build_proto::PrunedNode;
 use super::build_proto::build_request::Message as BuildReqMsg;
-use super::build_proto::graph_node::Node as GraphNodeKind;
 use super::build_proto::plan_build_request::Message as PlanReqMsg;
 use super::build_proto::{
     self as bp, BuildHeader, BuildOptions, BuildRequest, BuildServiceClient, BuildTarget,
-    FailureKind, GetBuilderInfoRequest, GraphBatch, GraphNode, PlanBuildRequest, SourceRef,
-    StartTargets,
+    FailureKind, GetBuilderInfoRequest, GraphBatch, PlanBuildRequest, SourceRef, StartTargets,
 };
 use super::store_proto::StorePathView;
 use super::transport::Endpoint;
@@ -45,6 +43,7 @@ use crate::syntax::symbol::{FxHashMap, FxHashSet};
 #[derive(Clone, Debug)]
 pub(crate) struct BuilderCaps {
     pub(crate) supports_plan: bool,
+    pub(crate) max_frame_bytes: usize,
 }
 
 /// Lazily parsed derivations reachable from a batch's targets, plus the subset
@@ -90,11 +89,17 @@ impl BuildClient {
                 store_dir()
             )));
         }
+        let max_frame_bytes = v
+            .max_frame_bytes
+            .filter(|&n| n > 0)
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(MAX_FRAME_BYTES, |n| n.min(MAX_FRAME_BYTES));
         Ok(Self {
             client,
             url,
             caps: BuilderCaps {
                 supports_plan: v.supports_plan.unwrap_or(false),
+                max_frame_bytes,
             },
             slab: ByteSlab::default(),
         })
@@ -118,16 +123,23 @@ impl BuildClient {
         };
         send_bidi(rt, &self.url, &mut stream, header)?;
         let url = &self.url;
-        let encoded = stream_graph(jobs, order, graph, &mut self.slab, &mut |batch| {
-            send_bidi(
-                rt,
-                url,
-                &mut stream,
-                BuildRequest {
-                    message: Some(BuildReqMsg::Graph(Box::new(batch))),
-                },
-            )
-        })?;
+        let encoded = stream_graph(
+            jobs,
+            order,
+            graph,
+            self.caps.max_frame_bytes,
+            &mut self.slab,
+            &mut |batch| {
+                send_bidi(
+                    rt,
+                    url,
+                    &mut stream,
+                    BuildRequest {
+                        message: Some(BuildReqMsg::Graph(Box::new(batch))),
+                    },
+                )
+            },
+        )?;
         send_bidi(
             rt,
             &self.url,
@@ -233,7 +245,7 @@ impl BuildClient {
                         }
                     }
                 }
-                Some(RespMsgView::Heartbeat(_)) | None => {}
+                Some(RespMsgView::Heartbeat(_) | RespMsgView::Progress(_)) | None => {}
             }
         }
         Ok(BuildOutcome { statuses, outputs })
@@ -272,9 +284,14 @@ impl BuildClient {
         let slab = &mut self.slab;
         let send_res: Result<()> = (|| {
             send(PlanReqMsg::Header(Box::new(make_header(options))))?;
-            let encoded = stream_graph(jobs, order, graph, slab, &mut |batch| {
-                send(PlanReqMsg::Graph(Box::new(batch)))
-            })?;
+            let encoded = stream_graph(
+                jobs,
+                order,
+                graph,
+                self.caps.max_frame_bytes,
+                slab,
+                &mut |batch| send(PlanReqMsg::Graph(Box::new(batch))),
+            )?;
             send(PlanReqMsg::Start(Box::new(StartTargets {
                 targets: encoded.targets,
             })))
@@ -318,6 +335,7 @@ fn stream_graph(
     jobs: &[Job],
     order: &[Drv],
     graph: &PreparedGraph,
+    max_frame_bytes: usize,
     slab: &mut ByteSlab,
     on_batch: &mut dyn FnMut(GraphBatch) -> Result<()>,
 ) -> Result<StreamedGraph> {
@@ -354,24 +372,22 @@ fn stream_graph(
     let mut src_handles: FxHashMap<StorePath, u32> = FxHashMap::default();
     let mut drv_handles: FxHashMap<StorePath, u32> = FxHashMap::default();
     let mut by_handle: FxHashMap<u32, String> = FxHashMap::default();
-    let mut cur = Vec::new();
+    let batch_target = BATCH_TARGET_BYTES.min(max_frame_bytes);
+    let mut cur = GraphBatch::default();
     let mut cur_bytes = 0usize;
-
-    let mut push_node = |node: GraphNode| -> Result<()> {
-        let size = frame_size(&node, EVENT_OVERHEAD);
-        if size > MAX_FRAME_BYTES {
+    let is_empty =
+        |b: &GraphBatch| b.sources.is_empty() && b.pruned.is_empty() && b.builds.is_empty();
+    let mut reserve = |cur: &mut GraphBatch, cur_bytes: &mut usize, size: usize| -> Result<()> {
+        if size > max_frame_bytes {
             return Err(Error::Protocol(format!(
-                "build graph node ({size} bytes) exceeds the {MAX_FRAME_BYTES}-byte frame limit"
+                "build graph node ({size} bytes) exceeds the {max_frame_bytes}-byte frame limit"
             )));
         }
-        if !cur.is_empty() && cur_bytes.saturating_add(size) > BATCH_TARGET_BYTES {
-            on_batch(GraphBatch {
-                nodes: mem::take(&mut cur),
-            })?;
-            cur_bytes = 0;
+        if !is_empty(cur) && cur_bytes.saturating_add(size) > batch_target {
+            on_batch(mem::take(cur))?;
+            *cur_bytes = 0;
         }
-        cur_bytes += size;
-        cur.push(node);
+        *cur_bytes += size;
         Ok(())
     };
 
@@ -387,14 +403,14 @@ fn stream_graph(
             let handle = alloc()?;
             drv_handles.insert(path.clone(), handle);
             by_handle.insert(handle, path.to_string());
-            push_node(GraphNode {
-                node: Some(GraphNodeKind::Pruned(Box::new(PrunedNode {
-                    handle: Some(handle),
-                    derivation_path: MessageField::some(drv_path),
-                    hash_derivation_modulo: None,
-                    outputs,
-                }))),
-            })?;
+            let node = PrunedNode {
+                handle: Some(handle),
+                derivation_path: MessageField::some(drv_path),
+                hash_derivation_modulo: None,
+                outputs,
+            };
+            reserve(&mut cur, &mut cur_bytes, frame_size(&node, EVENT_OVERHEAD))?;
+            cur.pruned.push(node);
             continue;
         }
         for src in &drv.input_srcs {
@@ -404,12 +420,12 @@ fn stream_graph(
             let sh = alloc()?;
             src_handles.insert(src.clone(), sh);
             let sp = encode_store_path(src, slab)?;
-            push_node(GraphNode {
-                node: Some(GraphNodeKind::Source(Box::new(SourceRef {
-                    handle: Some(sh),
-                    store_path: MessageField::some(sp),
-                }))),
-            })?;
+            let node = SourceRef {
+                handle: Some(sh),
+                store_path: MessageField::some(sp),
+            };
+            reserve(&mut cur, &mut cur_bytes, frame_size(&node, EVENT_OVERHEAD))?;
+            cur.sources.push(node);
         }
         for dep in drv.input_drvs.keys() {
             if !drv_handles.contains_key(dep) {
@@ -433,12 +449,11 @@ fn stream_graph(
         );
         drv_handles.insert(path.clone(), handle);
         by_handle.insert(handle, path.to_string());
-        push_node(GraphNode {
-            node: Some(GraphNodeKind::Build(Box::new(node))),
-        })?;
+        reserve(&mut cur, &mut cur_bytes, frame_size(&node, EVENT_OVERHEAD))?;
+        cur.builds.push(node);
     }
-    if !cur.is_empty() {
-        on_batch(GraphBatch { nodes: cur })?;
+    if !is_empty(&cur) {
+        on_batch(cur)?;
     }
 
     let mut targets = Vec::with_capacity(jobs.len());
@@ -491,7 +506,11 @@ fn make_header(options: &Options) -> BuildHeader {
             fallback_to_build: Some(options.try_fallback),
             max_silent_secs: Some(options.max_silent_time),
             timeout_secs: Some(options.build_timeout),
+            check: None,
+            force_rebuild: None,
+            stream_logs: Some(true),
         }),
+        idempotency_key: None,
     }
 }
 
@@ -518,7 +537,8 @@ fn failure_exit(kind: Option<FailureKind>) -> i32 {
         Some(
             FailureKind::FAILURE_KIND_PERMANENT
             | FailureKind::FAILURE_KIND_TRANSIENT
-            | FailureKind::FAILURE_KIND_DEPENDENCY_FAILED,
+            | FailureKind::FAILURE_KIND_DEPENDENCY_FAILED
+            | FailureKind::FAILURE_KIND_OOM_KILLED,
         ) => 100,
         Some(FailureKind::FAILURE_KIND_TIMED_OUT) => 101,
         Some(FailureKind::FAILURE_KIND_HASH_MISMATCH) => 102,
