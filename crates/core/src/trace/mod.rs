@@ -240,7 +240,7 @@ impl Obs {
 pub(crate) fn canon_target(path: &[u8]) -> Option<Vec<u8>> {
     sys::fs::canonicalize(&sys::native_path(path))
         .ok()
-        .map(|p| p.as_os_str().as_bytes().to_vec())
+        .map(|p| sys::path_to_internal(&p))
 }
 
 /// The queries of a working tree that a run may record. An entry holds the
@@ -466,6 +466,27 @@ impl Trace {
         dedupe_obs(all)
     }
 
+    /// Like [`Trace::take`], keeping the recorded observations for a later
+    /// caller (such as writing the local tracing cache after `--submit`).
+    pub fn snapshot(&self) -> Vec<Obs> {
+        let Some(i) = &self.0 else {
+            return Vec::new();
+        };
+        let all = {
+            let obs = i.obs.lock().unwrap();
+            let realised = i.realised.lock().unwrap();
+            if realised.is_empty() {
+                obs.clone()
+            } else {
+                obs.iter()
+                    .filter(|o| !o.is_under_realised(&realised))
+                    .cloned()
+                    .collect()
+            }
+        };
+        dedupe_obs(all)
+    }
+
     /// Record bytes provided by a caller that has already read the file.
     pub fn file(&self, path: &[u8], meta: &fs::Metadata, bytes: &[u8]) {
         self.record_bytes(path, meta, bytes, None);
@@ -636,7 +657,7 @@ impl Trace {
         if self.is_on() {
             self.record(Obs::Canon {
                 path: path.to_vec(),
-                target: target.map(|t| t.as_os_str().as_bytes().to_vec()),
+                target: target.map(sys::path_to_internal),
             });
         }
     }
@@ -731,7 +752,7 @@ impl Trace {
             }
         });
         self.record(Obs::Tree {
-            root: root.as_os_str().as_bytes().to_vec(),
+            root: sys::path_to_internal(root),
             nar_hash,
             stat_hash,
             filtered,

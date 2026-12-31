@@ -32,8 +32,9 @@ use super::line::{ErrorLine, Job, Line};
 use super::lower::{
     BATCH_TARGET_BYTES, ByteSlab, EVENT_OVERHEAD, FilterHint, Filters, HandleMaps,
     INLINE_MAX_BYTES, MAX_FRAME_BYTES, SourceWriter, encode_build_node, encode_error_bounded,
-    encode_nar, encode_outputs, encode_source_node, encode_target, frame_size, modulo_bytes,
-    offered_outputs, shared_bytes, store_path_digest, store_path_with_digest,
+    encode_nar, encode_observation, encode_outputs, encode_source_node, encode_target, frame_size,
+    is_portable_obs, modulo_bytes, offered_outputs, shared_bytes, store_path_digest,
+    store_path_with_digest,
 };
 use super::proto;
 use super::proto::__buffa::view::oneof::submit_response::Message as RespMsgView;
@@ -57,6 +58,8 @@ use crate::store::path::{StorePath, store_dir};
 use crate::store::source::{SourceKind, SourceOrigin, Src, SrcPath};
 use crate::syntax::symbol::{FxHashMap, FxHashSet};
 use crate::sys::path_to_internal;
+use crate::trace::run::LazyTables;
+use crate::trace::{Kind as TraceKind, Obs, dedupe_obs};
 
 const PRODUCER: &str = concat!("iets/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -711,9 +714,33 @@ pub struct SubmitStats {
     pub errors: u64,
 }
 
+/// Read set passed to [`Submitter::read_set`] before closing a stream.
+pub enum ReadSet {
+    Complete(Vec<Obs>),
+    Incomplete,
+}
+
+impl ReadSet {
+    /// Captures the evaluator's recorded read set. When `keep_trace` is true,
+    /// leaves the observations in place for a later tracing-cache write.
+    pub fn capture(ev: &Evaluator, keep_trace: bool) -> Self {
+        let trace = ev.trace();
+        if !trace.is_cacheable() {
+            return Self::Incomplete;
+        }
+        let obs = if keep_trace {
+            trace.snapshot()
+        } else {
+            trace.take()
+        };
+        Self::Complete(obs)
+    }
+}
+
 enum Msg {
     Line(Line),
     Fatal(String),
+    ReadSet(ReadSet),
 }
 
 /// Background ConnectRPC submission handle. Owns its own OS thread and Tokio
@@ -730,20 +757,58 @@ impl Submitter {
         run_id: Option<RunId>,
         on_settled: Option<SettledFn>,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        let drv = ev.drv.clone();
-        let known = ev.known.clone();
         let confined_mode = ev.confined().then(|| store_hooks::mode_name(ev));
+        Self::spawn(
+            SubmitInputs::Live {
+                drv: ev.drv.clone(),
+                known: ev.known.clone(),
+            },
+            confined_mode,
+            endpoint,
+            run_id,
+            on_settled,
+        )
+    }
+
+    /// Starts a single submission stream over lazily indexed cached tables,
+    /// without building an evaluator or decoding pruned derivations.
+    pub fn start_from_tables(
+        tables: LazyTables,
+        pure: bool,
+        restrict_eval: bool,
+        endpoint: SubmitEndpoint,
+    ) -> Result<Self> {
+        let confined_mode =
+            (pure || restrict_eval).then(|| store_hooks::mode_name_for(restrict_eval));
+        Self::spawn(
+            SubmitInputs::Cached(tables),
+            confined_mode,
+            endpoint,
+            None,
+            None,
+        )
+    }
+
+    fn spawn(
+        inputs: SubmitInputs,
+        confined_mode: Option<&'static str>,
+        endpoint: SubmitEndpoint,
+        run_id: Option<RunId>,
+        on_settled: Option<SettledFn>,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let thread = thread::Builder::new()
             .name("eval-submit".into())
+            // hashing a derivation recurses through inputs missing from the
+            // modulo-hash cache (for example, an entry without Part::DrvHashes)
+            .stack_size(64 << 20)
             .spawn(session::bind(move || {
                 let allow_local_hint = endpoint.is_unix();
                 let mut wire = Wire::open(&endpoint)?;
                 wire.push_event(header_event(run_id))?;
                 let session = SubmitSession {
                     wire,
-                    drv,
-                    known,
+                    inputs,
                     confined_mode,
                     allow_local_hint,
                     is_worker: run_id.is_some(),
@@ -756,6 +821,7 @@ impl Submitter {
                     slab: ByteSlab::default(),
                     stats: SubmitStats::default(),
                     had_fatal: false,
+                    read_set: None,
                 };
                 session.run(rx)
             }))
@@ -769,6 +835,10 @@ impl Submitter {
 
     pub fn fatal(&self, message: String) {
         let _ = self.tx.blocking_send(Msg::Fatal(message));
+    }
+
+    pub fn read_set(&self, read_set: ReadSet) {
+        let _ = self.tx.blocking_send(Msg::ReadSet(read_set));
     }
 
     pub fn finish(self) -> Result<SubmitStats> {
@@ -785,6 +855,8 @@ pub fn submit_run_end(
     run_id: RunId,
     complete: bool,
     fatal_error: Option<String>,
+    read_set: bool,
+    expected_part_count: u64,
 ) -> Result<()> {
     let mut wire = Wire::open(endpoint)?;
     wire.push_event(header_event(Some(run_id)))?;
@@ -799,6 +871,13 @@ pub fn submit_run_end(
     } else {
         proto::RunStatus::RUN_STATUS_FAILED
     };
+    let read_set_status = read_set.then(|| {
+        if status == proto::RunStatus::RUN_STATUS_COMPLETE {
+            proto::ReadSetStatus::READ_SET_STATUS_COMPLETE.into()
+        } else {
+            proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE.into()
+        }
+    });
     wire.close_and_verify(proto::EvalSummary {
         status: Some(status.into()),
         source_count: Some(0),
@@ -806,6 +885,8 @@ pub fn submit_run_end(
         pruned_count: Some(0),
         target_count: Some(0),
         error_count: Some(error_count),
+        read_set_status,
+        expected_part_count: Some(expected_part_count),
     })
 }
 
@@ -847,10 +928,28 @@ struct Batch {
     srcs: FxHashMap<StorePath, result::Result<LoadedSrc, String>>,
 }
 
+enum SubmitInputs {
+    Live {
+        drv: DrvState,
+        known: SharedMap<StorePath, Known>,
+    },
+    Cached(LazyTables),
+}
+
+impl SubmitInputs {
+    fn known(&self) -> Result<&SharedMap<StorePath, Known>> {
+        match self {
+            Self::Live { known, .. } => Ok(known),
+            Self::Cached(tables) => tables
+                .known()
+                .ok_or_else(|| Error::Store("unreadable cached source tables".into())),
+        }
+    }
+}
+
 struct SubmitSession {
     wire: Wire,
-    drv: DrvState,
-    known: SharedMap<StorePath, Known>,
+    inputs: SubmitInputs,
     confined_mode: Option<&'static str>,
     allow_local_hint: bool,
     is_worker: bool,
@@ -864,6 +963,7 @@ struct SubmitSession {
     slab: ByteSlab,
     stats: SubmitStats,
     had_fatal: bool,
+    read_set: Option<ReadSet>,
 }
 
 impl SubmitSession {
@@ -895,6 +995,9 @@ impl SubmitSession {
                         self.submit_jobs(&mut jobs)?;
                         self.emit_error(Vec::new(), message, true)?;
                     }
+                    Msg::ReadSet(rs) => {
+                        self.read_set = Some(rs);
+                    }
                 }
             }
             self.submit_jobs(&mut jobs)?;
@@ -912,7 +1015,7 @@ impl SubmitSession {
 
     fn check_store_read(&self, path: &StorePath) -> Result<()> {
         if let Some(mode) = self.confined_mode
-            && !self.known.lock().contains_key(path)
+            && !self.inputs.known()?.lock().contains_key(path)
         {
             return Err(Error::Store(format!(
                 "access to absolute path '{path}' is forbidden in {mode}"
@@ -922,10 +1025,19 @@ impl SubmitSession {
     }
 
     fn load_drv_source(&self, path: &StorePath) -> Result<(Arc<Vec<u8>>, BTreeSet<StorePath>)> {
-        if let Some(aterm) = self.drv.aterm(path)
-            && let Some(references) = self.drv.references(path)
-        {
-            return Ok((aterm, references));
+        match &self.inputs {
+            SubmitInputs::Live { drv, .. } => {
+                if let Some(aterm) = drv.aterm(path)
+                    && let Some(references) = drv.references(path)
+                {
+                    return Ok((aterm, references));
+                }
+            }
+            SubmitInputs::Cached(tables) => {
+                if let Some((aterm, references)) = tables.aterm_and_refs(path) {
+                    return Ok((Arc::new(aterm.to_vec()), references));
+                }
+            }
         }
         self.check_store_read(path)?;
         let (text, references, _) = load_drv(path, &|_| None)?;
@@ -933,37 +1045,56 @@ impl SubmitSession {
     }
 
     fn read_derivation(&self, path: &StorePath) -> result::Result<Derivation, DrvError> {
-        self.drv.read_derivation(path, |p| {
+        let from_store = |p: &StorePath| {
             self.check_store_read(p)
                 .map_err(|e| DrvError(e.to_string()))?;
             load_derivation_from_store(p)
-        })
+        };
+        match &self.inputs {
+            SubmitInputs::Live { drv, .. } => drv.read_derivation(path, from_store),
+            SubmitInputs::Cached(tables) => match tables.aterm(path) {
+                Some(aterm) => Derivation::parse(aterm, Derivation::name_from_path(path)?),
+                None => from_store(path),
+            },
+        }
     }
 
     fn read_derivation_arc(&self, path: &StorePath) -> result::Result<Arc<Derivation>, DrvError> {
-        self.drv.read_derivation_arc(path, |p| {
-            self.check_store_read(p)
-                .map_err(|e| DrvError(e.to_string()))?;
-            load_derivation_from_store(p)
-        })
+        match &self.inputs {
+            SubmitInputs::Live { drv, .. } => drv.read_derivation_arc(path, |p| {
+                self.check_store_read(p)
+                    .map_err(|e| DrvError(e.to_string()))?;
+                load_derivation_from_store(p)
+            }),
+            SubmitInputs::Cached(_) => self.read_derivation(path).map(Arc::new),
+        }
     }
 
     fn modulo_hash(&self, path: &StorePath, drv: &Derivation) -> Result<Arc<DrvHash>> {
-        let (mut local, known) = {
-            let cache = self.drv.hash_cache.lock().unwrap();
-            if let Some(hit) = cache.get(path) {
-                return Ok(Arc::clone(hit));
+        let cache_lock = match &self.inputs {
+            SubmitInputs::Live { drv, .. } => &*drv.hash_cache,
+            SubmitInputs::Cached(tables) => {
+                if let Some(hit) = tables.cached_hash(path) {
+                    return Ok(hit);
+                }
+                tables.hash_cache()
             }
-            let subset = cache.subset(drv.input_drvs.keys());
-            let len = subset.len();
-            (subset, len)
         };
-        let hash =
-            hash_derivation_modulo(drv, false, &mut local, &mut |p| self.read_derivation(p))?;
-        let mut cache = self.drv.hash_cache.lock().unwrap();
-        if local.len() > known {
-            cache.absorb(local);
+        let mut cache = cache_lock.lock().unwrap();
+        if let Some(hit) = cache.get(path) {
+            return Ok(Arc::clone(hit));
         }
+        if let SubmitInputs::Cached(tables) = &self.inputs {
+            for dep in drv.input_drvs.keys() {
+                if !cache.contains_key(dep)
+                    && let Some(h) = tables.cached_hash(dep)
+                {
+                    cache.insert(dep.clone(), h);
+                }
+            }
+        }
+        let hash =
+            hash_derivation_modulo(drv, false, &mut cache, &mut |p| self.read_derivation(p))?;
         cache.insert(path.clone(), Arc::clone(&hash));
         Ok(hash)
     }
@@ -987,7 +1118,7 @@ impl SubmitSession {
 
     fn load_src_entry(&mut self, path: &StorePath) -> Result<LoadedSrc> {
         let digest = store_path_digest(path)?;
-        let origin = match self.known.origin(path) {
+        let origin = match self.inputs.known()?.origin(path) {
             None if path.is_derivation() => {
                 let (text, references) = self.load_drv_source(path)?;
                 Some(SourceOrigin {
@@ -1034,14 +1165,15 @@ impl SubmitSession {
         for mut job in jobs.drain(..) {
             match self.emit_job_graph(&mut batch, &job.drv_path)? {
                 Ok(handle) => {
-                    let attr_path = if self.on_settled.is_some() {
+                    let keep = self.on_settled.is_some();
+                    let attr_path = if keep {
                         job.attr_path.clone()
                     } else {
                         mem::take(&mut job.attr_path)
                     };
                     let target = proto::EvalEvent {
                         event: Some(Event::Target(Box::new(encode_target(
-                            &mut job, attr_path, handle,
+                            &mut job, attr_path, handle, keep,
                         )))),
                     };
                     let size = frame_size(&target, EVENT_OVERHEAD);
@@ -1787,7 +1919,54 @@ impl SubmitSession {
         self.wire.push_event_sized(ev, size)
     }
 
-    fn finish(self) -> Result<SubmitStats> {
+    fn emit_read_set(&mut self, read_set: ReadSet) -> Result<proto::ReadSetStatus> {
+        const OBS_OVERHEAD: usize = 16;
+        let ReadSet::Complete(obs) = read_set else {
+            return Ok(proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE);
+        };
+        if self.had_fatal || !obs.iter().all(is_portable_obs) {
+            return Ok(proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE);
+        }
+        let obs = compact_regular_file_stats(obs);
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
+        for item in &obs {
+            let Some(encoded) = encode_observation(item, &mut self.slab) else {
+                continue;
+            };
+            let size = frame_size(&encoded, OBS_OVERHEAD);
+            if size.saturating_add(EVENT_OVERHEAD) > MAX_FRAME_BYTES {
+                return Ok(proto::ReadSetStatus::READ_SET_STATUS_INCOMPLETE);
+            }
+            if !batch.is_empty() && batch_bytes.saturating_add(size) > BATCH_TARGET_BYTES {
+                self.push_read_set_batch(mem::take(&mut batch))?;
+                batch_bytes = 0;
+            }
+            batch_bytes += size;
+            batch.push(encoded);
+        }
+        if !batch.is_empty() {
+            self.push_read_set_batch(batch)?;
+        }
+        Ok(proto::ReadSetStatus::READ_SET_STATUS_COMPLETE)
+    }
+
+    fn push_read_set_batch(&mut self, observations: Vec<proto::Observation>) -> Result<()> {
+        let ev = proto::EvalEvent {
+            event: Some(Event::ReadSet(Box::new(proto::ReadSetBatch {
+                observations,
+            }))),
+        };
+        self.wire.push_event(ev)
+    }
+
+    fn finish(mut self) -> Result<SubmitStats> {
+        let read_set_status = self
+            .read_set
+            .take()
+            .map(|rs| self.emit_read_set(rs))
+            .transpose()?
+            .map(Into::into);
         let status = if self.is_worker {
             proto::RunStatus::RUN_STATUS_PARTIAL
         } else if self.had_fatal {
@@ -1803,6 +1982,8 @@ impl SubmitSession {
             pruned_count: Some(stats.pruned),
             target_count: Some(stats.targets),
             error_count: Some(stats.errors),
+            read_set_status,
+            expected_part_count: None,
         };
         self.wire.close_and_verify(summary)?;
         Ok(stats)
@@ -1835,6 +2016,58 @@ fn parse_digest_set<'a>(
         }
     }
     Ok(out)
+}
+
+/// Drops non-following regular-file `Stat` entries covered by a `File` read of
+/// the same path, setting `follow = false` so a symlink replacement still
+/// invalidates. `ReadSetBatch` is an unordered set, so folding non-adjacent
+/// pairs removes worker-interleaving jitter and matches cached replay.
+fn compact_regular_file_stats(mut obs: Vec<Obs>) -> Vec<Obs> {
+    if !cfg!(unix) {
+        return obs;
+    }
+    let mut regular_stats = FxHashSet::default();
+    let mut files = FxHashSet::default();
+    let mut had_nofollow_file = false;
+    for item in &obs {
+        match item {
+            Obs::Stat {
+                path,
+                follow: false,
+                kind: TraceKind::Regular,
+            } => {
+                regular_stats.insert(path.clone());
+            }
+            Obs::File { path, follow, .. } => {
+                had_nofollow_file |= !follow;
+                files.insert(path.clone());
+            }
+            _ => {}
+        }
+    }
+    if regular_stats.is_empty() || files.is_empty() {
+        return obs;
+    }
+    let mut tightened = false;
+    obs.retain_mut(|item| match item {
+        Obs::Stat {
+            path,
+            follow: false,
+            kind: TraceKind::Regular,
+        } => !files.contains(path),
+        Obs::File { path, follow, .. } => {
+            if *follow && regular_stats.contains(path) {
+                *follow = false;
+                tightened = true;
+            }
+            true
+        }
+        _ => true,
+    });
+    if tightened && had_nofollow_file {
+        return dedupe_obs(obs);
+    }
+    obs
 }
 
 #[cfg(test)]
@@ -1900,5 +2133,48 @@ mod tests {
         assert_eq!(RunId::parse_hex(&hex).unwrap(), id);
         assert!(RunId::parse_hex("abcd").is_err());
         assert!(RunId::parse_hex(&"zz".repeat(16)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_regular_file_stats_folds_non_adjacent_and_keeps_conflicts() {
+        let file = |path: &[u8], follow: bool| Obs::File {
+            path: path.to_vec(),
+            follow,
+            size: 2,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            dev: 1,
+            ino: 2,
+            hash: [7; 32],
+        };
+        let stat = |path: &[u8], follow: bool, kind: TraceKind| Obs::Stat {
+            path: path.to_vec(),
+            follow,
+            kind,
+        };
+        let input = vec![
+            stat(b"/a", false, TraceKind::Regular),
+            stat(b"/only", false, TraceKind::Regular),
+            stat(b"/missing", false, TraceKind::Missing),
+            file(b"/a", true),
+            stat(b"/a", false, TraceKind::Symlink),
+            stat(b"/a", true, TraceKind::Regular),
+            file(b"/b", false),
+            stat(b"/b", false, TraceKind::Regular),
+            file(b"/b", true),
+        ];
+        let got = compact_regular_file_stats(input);
+        assert_eq!(
+            got,
+            vec![
+                stat(b"/only", false, TraceKind::Regular),
+                stat(b"/missing", false, TraceKind::Missing),
+                file(b"/a", false),
+                stat(b"/a", false, TraceKind::Symlink),
+                stat(b"/a", true, TraceKind::Regular),
+                file(b"/b", false),
+            ]
+        );
     }
 }

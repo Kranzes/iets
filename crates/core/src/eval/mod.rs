@@ -10,7 +10,7 @@ mod tests;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::str::from_utf8;
@@ -521,6 +521,14 @@ impl SharedMap<StorePath, Known> {
             .collect()
     }
 
+    /// The paths evaluation may read that have nothing to upload them from.
+    pub fn on_disk(&self) -> BTreeSet<StorePath> {
+        (self.lock().iter())
+            .filter(|(_, k)| k.origin.is_none() && k.fetched.is_none())
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     pub fn fetched(&self, p: &StorePath) -> Option<Arc<Fetched>> {
         self.lock().get(p)?.fetched.clone()
     }
@@ -903,7 +911,7 @@ impl EvalConfig {
     /// `trace` for a run that has an entry in `store`. The store also
     /// keeps what follows from a revision (`source::scm::rev_count`).
     pub fn trace_in(mut self, store: Option<&store::Store>) -> EvalConfig {
-        self.trace = store.is_some();
+        self.trace |= store.is_some();
         self.trace_store = store.cloned();
         self
     }

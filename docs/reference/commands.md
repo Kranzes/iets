@@ -691,6 +691,7 @@ lines have no `stats`.
 | `--no-instantiate` | identical | `system` from the `system` attribute (`unknown` without one), no `requiredSystemFeatures`, no `inputDrvs`, no roots. Refused with `--show-input-drvs`, `--check-cache-status` or `--constituents`, with the same message. |
 | `--dump-drvs DIR` | iets only | Writes each derivation the evaluation creates to `DIR/<drv basename>`, but not the aggregates that `--constituents` rewrites afterwards. Needs no daemon with `--no-instantiate`. Also served from the tracing cache. |
 | `--submit URL` | iets only | Streams the jobs, their store derivation graph, and missing sources to a ConnectRPC endpoint instead of printing JSON lines. See **ConnectRPC submission** below. |
+| `--submit-read-set` | iets only | With `--submit`, streams recorded file system observations as `ReadSetBatch` events and sets `EvalSummary.read_set_status`. |
 | `--eval-store URL` | supported | `daemon`, `unix:///path`, `ssh-ng://host`. Cache status and constituents read the `.drv`s back from `/nix/store`, so they need the local daemon, as nix-eval-jobs needs a local store. |
 | `--gc-roots-dir DIR` | identical | A `DIR/<drv basename>` link, registered as a GC root, for every job and every rewritten aggregate. Skipped when the link exists. Nothing with `--no-instantiate`. iets creates `DIR`; nix-eval-jobs gives an error per job when it is missing. |
 | `--check-cache-status` | identical | `isCached`, `cacheStatus`, `neededBuilds`, `neededSubstitutes`. See **Cache status** below. |
@@ -700,7 +701,7 @@ lines have no `stats`.
 | `--workers N` | different meaning | Worker processes (default: the cores, at most 4; nix-eval-jobs: 1), or fibers of one process with `--max-memory-size 0`. |
 | `--max-memory-size MB` | identical default | Worker processes restart above `MB`, 4096 like nix-eval-jobs. `0` is iets's own: one process with no limit. |
 | `--chunks M --chunk N`, `--chunk-depth D` | iets only | Evaluate part `N` (0 to M-1) of `M` parts of the tree, split at depth `D` (default 2). Each chunk caches independently in the tracing cache. |
-| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. `--submit` never uses the tracing cache. |
+| `--no-tracing-cache`, `--no-ir-cache`, `--no-cache`, `--cache-dir DIR` | as for `eval` | See `docs/explanation/caching.md`. With `--submit`, a hit replays the cached jobs and tables in one `Submit` stream with live node negotiation. |
 | `--impure` | identical | Turns off the pure evaluation that `--flake` implies. |
 | `--show-trace` | accepted | The trace is always in the error text. With `--log-format internal-json` it also goes into the error records, as in Nix. |
 | `--option k v` | as for `eval` | `allow-import-from-derivation`, `restrict-eval`, and `allowed-uris` are applied. `eval-cache` holds on its own: iets has no Nix evaluation cache. Unimplemented client settings and every store setting (substituters) give one `ignored-setting` warning. |
@@ -787,8 +788,24 @@ that the server's `SubmissionReceipt` counts match its `EvalSummary` before
 exiting 0.
 
 Like `--no-instantiate`, `--submit` needs no daemon, writes nothing to the
-store, and does not build derivations for Import From Derivation. It refuses
-the same options as `--no-instantiate`, plus `--apply`.
+store, and does not build derivations for Import From Derivation. It accepts
+`--show-input-drvs` because every `BuildNode` already carries `input_builds`,
+carries `--apply` in `TargetBinding.extra_value_json`, and refuses
+`--check-cache-status` and `--constituents`. A job with an `--apply` result
+near 4 MiB or larger is an error, because one message holds the whole result.
+A store path that only this result names is not sent. A
+tracing-cache hit replays the cached jobs and derivation/source tables in one
+`Submit` stream (no `run_id`, no workers) and negotiates `OfferNodes` against
+the target endpoint.
+
+Pass `--submit-read-set` with `--submit` to stream the recorded file system
+observations as `ReadSetBatch` events before `EvalSummary`, and set
+`EvalSummary.read_set_status`. Tracing stays on even when `--no-tracing-cache`
+or `--no-cache` disables the local cache directory. Non-portable inputs such as
+environment variables, current time, SCM queries, and impure fetches are never
+sent and mark the stream `READ_SET_STATUS_INCOMPLETE`. In a multi-stream run,
+the merged read set is complete only when all `expected_part_count` worker
+streams and the closing stream arrive and report `READ_SET_STATUS_COMPLETE`.
 
 ### Instantiation
 
