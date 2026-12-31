@@ -40,19 +40,28 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         // iets produces and consumes these messages directly rather than
         // proxying them; omitting unknown-field vectors shrinks every struct.
         buffa.preserve_unknown_fields = false;
+        buffa.generate_with_setters = false;
         // Keep hot, small, non-recursive oneofs inline to avoid per-entry Box
         // allocations when streaming large source trees and derivation outputs.
         buffa.unboxed_oneof_fields.extend(
             [
-                ".nix.eval.v1.SourceEntry",
-                ".nix.eval.v1.Output",
+                ".nix.store.v1.TreeEntry",
+                ".nix.build.v1.Output",
                 ".nix.eval.v1.SourceNode",
                 ".nix.eval.v1.SubmitResponse",
+                ".nix.store.v1.ObjectHeader",
+                ".nix.store.v1.EnsureResult",
+                ".nix.build.v1.BuildResponse",
+                ".nix.build.v1.BuildFinished",
             ]
             .map(String::from),
         );
         connectrpc_build::Config::new()
-            .files(&["proto/nix/eval/v1/eval.proto"])
+            .files(&[
+                "proto/nix/store/v1/store.proto",
+                "proto/nix/build/v1/build.proto",
+                "proto/nix/eval/v1/eval.proto",
+            ])
             .includes(&["proto"])
             .buffa_config(buffa)
             .file_per_package(true)

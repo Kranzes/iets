@@ -1,0 +1,415 @@
+// ConnectRPC protocol for reading and writing Nix store objects.
+//
+// StoreService owns data only; it never executes builds (see
+// nix.build.v1.BuildService). A read-only cache or upstream store is a
+// StoreService that sets `writable = false` in GetStoreInfo and rejects
+// PutObjects.
+//
+// Store objects travel as typed file system entries, as
+// inline bytes for small regular files, or as a same-host local path hint over
+// a Unix socket. Backends choose their own storage layout and chunking without
+// NAR framing on the wire.
+//
+// Every uncompressed message is at most 16 MiB.
+edition = "2023";
+
+package nix.store.v1;
+
+// Reads, writes, and fetches store objects.
+service StoreService {
+  // Returns the store directory and supported capabilities.
+  rpc GetStoreInfo(GetStoreInfoRequest) returns (GetStoreInfoResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Queries existence and optional metadata for a batch of store paths.
+  // Missing digests are omitted from `objects`; lookup failures appear in
+  // `errors` so transient failures do not look like misses.
+  rpc BatchGetObjectInfo(BatchGetObjectInfoRequest) returns (BatchGetObjectInfoResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // Streams metadata for the transitive reference closure of the requested
+  // store paths, deduplicated, with references before referrers (excluding
+  // self-references). Missing digests are omitted.
+  rpc GetClosure(GetClosureRequest) returns (stream GetClosureResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // Streams the contents of one or more store objects.
+  //
+  // Objects may be emitted in any order (for example, completion order so a
+  // slow object does not block ready ones). For each requested digest, the
+  // server sends `missing`, `error`, or a `header` with a unique stream-local
+  // 1-based handle. When `header` selects `streamed` delivery, all of its
+  // `data` messages follow immediately, ending with `TreeEnd` or `TreeAbort`,
+  // before the next object's `header`.
+  rpc GetObjects(GetObjectsRequest) returns (stream GetObjectsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
+  // Uploads one or more store objects, references before referrers (excluding
+  // self-references and references already present in the store).
+  //
+  // Each object starts with a `header` carrying a unique stream-local 1-based
+  // handle. When `header` selects `streamed` delivery, all of its `data`
+  // messages follow immediately, ending with `TreeEnd` or `TreeAbort`,
+  // before the next object's `header`. When `info.nar` is omitted, the server
+  // may compute it from the canonical pre-order `TreeData`; when supplied, the
+  // server verifies it. On a mid-stream failure, already-completed immutable
+  // objects may remain committed. Read-only stores reject this RPC with
+  // PERMISSION_DENIED or UNIMPLEMENTED.
+  rpc PutObjects(stream PutObjectsRequest) returns (PutObjectsResponse);
+
+  // Makes pre-existing store paths present in this store, typically by fetching
+  // them from upstream stores. Stores with `supports_ensure = false` reject
+  // this RPC with UNIMPLEMENTED.
+  rpc EnsureObjects(EnsureObjectsRequest) returns (stream EnsureObjectsResponse);
+
+  // Registers an indirect GC root symlink pointing at a store object on a
+  // same-host store, preventing garbage collection while `link_path` exists and
+  // points into the store. Stores with `supports_roots = false` reject this RPC
+  // with UNIMPLEMENTED. Other RPCs do not imply a cross-RPC GC pin.
+  rpc AddRoot(AddRootRequest) returns (AddRootResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+message GetStoreInfoRequest {}
+
+message GetStoreInfoResponse {
+  // Store directory prefix without a trailing slash, such as "/nix/store".
+  // Every `StorePath` exchanged with this store is relative to this directory.
+  string store_dir = 1;
+  // Whether the caller may call `PutObjects`.
+  bool writable = 2;
+  // Whether `PutObjects` accepts `ObjectHeader.local_hint` on a same-host
+  // Unix socket.
+  bool accepts_local_paths = 3;
+  // Whether `GetObjects` may return `ObjectHeader.local_hint` on a same-host
+  // Unix socket when the request sets `allow_local_paths = true`.
+  bool serves_local_paths = 4;
+  // Whether the store implements `EnsureObjects`.
+  bool supports_ensure = 5;
+  // Whether the caller may upload unsigned input-addressed objects. Unset when
+  // the store does not enforce or report this distinction.
+  bool accepts_unsigned = 6;
+  // Whether the store implements `AddRoot` for same-host indirect GC roots.
+  bool supports_roots = 7;
+  // Maximum uncompressed message size this store accepts, in bytes. Unset or 0
+  // means the 16 MiB protocol default.
+  uint64 max_frame_bytes = 8;
+  // Maximum number of digests accepted in one `BatchGetObjectInfo` or
+  // `GetClosure` request. Unset or 0 means no server-advertised cap.
+  uint32 max_batch_digests = 9;
+  // Whether `PutObjects` accepts `LocalPath.filter` on `local_hint`. When
+  // false, clients stream filtered directories via `TreeData`.
+  bool accepts_local_path_filter = 10;
+}
+
+message BatchGetObjectInfoRequest {
+  // Raw 20-byte store path digests to query.
+  repeated bytes digests = 1;
+  // When false, the server may populate only `ObjectInfo.store_path` for fast
+  // existence checks.
+  bool include_metadata = 2;
+  // When true, check only objects already present locally without probing
+  // upstream stores.
+  bool local_only = 3;
+}
+
+message BatchGetObjectInfoResponse {
+  // Present store objects. Missing digests are omitted.
+  repeated ObjectInfo objects = 1;
+  // Per-digest lookup failures, distinct from missing objects.
+  repeated ObjectError errors = 2;
+}
+
+message GetClosureRequest {
+  // Raw 20-byte store path digests of the closure roots.
+  repeated bytes digests = 1;
+  // When false, the server may populate only `ObjectInfo.store_path` for fast
+  // closure listing.
+  bool include_metadata = 2;
+}
+
+message GetClosureResponse {
+  // Batch of closure objects in topological order (references before referrers).
+  repeated ObjectInfo objects = 1;
+}
+
+// Metadata describing one store object.
+message ObjectInfo {
+  StorePath store_path = 1;
+  // NAR SHA-256 digest and serialized size when known, for Nix compatibility.
+  NarMetadata nar = 2;
+  // Direct references, sorted by store path. May include `store_path` itself
+  // for a self-referencing store object.
+  repeated StorePath references = 3;
+  // Derivation path that produced this store object, when known.
+  StorePath deriver = 4;
+  // Detached signatures over the store object's fingerprint.
+  repeated Signature signatures = 5;
+  // Content address for content-addressed store objects. Unset for
+  // input-addressed store objects.
+  ContentAddress content_address = 6;
+}
+
+// Detached signature over a store object's fingerprint.
+message Signature {
+  // Signing key name, such as "cache.nixos.org-1". Must not be empty or contain
+  // `:`.
+  string key_name = 1;
+  // Raw signature bytes (for example, 64 bytes for Ed25519).
+  bytes signature = 2;
+}
+
+// Content address of a store object.
+message ContentAddress {
+  ContentAddressMethod method = 1;
+  Digest digest = 2;
+}
+
+// Header introducing one store object on `GetObjects` or `PutObjects`.
+message ObjectHeader {
+  // Stream-local 1-based handle, unique within the RPC stream and never reused.
+  uint32 handle = 1;
+  ObjectInfo info = 2;
+  oneof delivery {
+    // Small non-executable regular file carried directly in this header.
+    InlineContent inline_content = 3;
+    // Same-host file system path, used only on Unix sockets. On `PutObjects`,
+    // the caller must not mutate the path concurrently; servers reject
+    // disallowed or unreachable paths with FAILED_PRECONDITION and fail closed
+    // on an `info.nar` mismatch. On `GetObjects`, `filter` must be unset and
+    // the path remains valid at least until the stream closes.
+    LocalPath local_hint = 4;
+    // Typed file system entries follow immediately in `TreeData` messages
+    // for `handle`, terminated by `TreeEnd` or `TreeAbort`.
+    StreamedContent streamed = 5;
+  }
+}
+
+message GetObjectsRequest {
+  // Raw 20-byte store path digests to fetch.
+  repeated bytes digests = 1;
+  // True only on a same-host Unix socket when the client can read a
+  // `local_hint` path directly.
+  bool allow_local_paths = 2;
+}
+
+message GetObjectsResponse {
+  oneof message {
+    ObjectHeader header = 1;
+    TreeData data = 2;
+    ObjectMissing missing = 3;
+    Heartbeat heartbeat = 4;
+    ObjectError error = 5;
+  }
+}
+
+message ObjectMissing {
+  // Raw 20-byte store path digest absent from the store.
+  bytes digest = 1;
+}
+
+// Per-object failure distinct from `ObjectMissing`.
+message ObjectError {
+  // Raw 20-byte store path digest.
+  bytes digest = 1;
+  // True when the failure is transient and retrying may succeed.
+  bool retryable = 2;
+  string message = 3;
+}
+
+message PutObjectsRequest {
+  oneof message {
+    ObjectHeader header = 1;
+    TreeData data = 2;
+    Heartbeat heartbeat = 3;
+  }
+}
+
+message PutObjectsResponse {
+  // Number of accepted objects (including objects already present in the
+  // store), excluding objects terminated by `TreeAbort`. Servers always set
+  // this field; clients reject a mismatch.
+  uint64 accepted_count = 1;
+  // Optional count of bytes persisted after deduplication, for reporting.
+  uint64 bytes_stored = 2;
+}
+
+message EnsureObjectsRequest {
+  repeated StorePath store_paths = 1;
+}
+
+message EnsureObjectsResponse {
+  oneof message {
+    ObjectProgress progress = 1;
+    EnsureResult result = 2;
+    Heartbeat heartbeat = 3;
+  }
+}
+
+message ObjectProgress {
+  // Raw 20-byte store path digest.
+  bytes digest = 1;
+  uint64 bytes_done = 2;
+  uint64 bytes_total = 3;
+}
+
+message EnsureResult {
+  // Raw 20-byte store path digest.
+  bytes digest = 1;
+  oneof outcome {
+    EnsureReady ready = 2;
+    string error = 3;
+  }
+}
+
+message EnsureReady {}
+
+message AddRootRequest {
+  // Store object that `link_path` targets.
+  StorePath store_path = 1;
+  // Absolute path of the caller-created symlink on the local file system. Uses
+  // raw OS path bytes on Unix and `/`-separated bytes on Windows.
+  bytes link_path = 2;
+}
+
+message AddRootResponse {}
+
+// Keepalive sent while a stream is idle. Receivers ignore it.
+message Heartbeat {}
+
+// Hash algorithm used by Nix content addresses and digests.
+enum HashAlgorithm {
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+  HASH_ALGORITHM_MD5 = 1;
+  HASH_ALGORITHM_SHA1 = 2;
+  HASH_ALGORITHM_SHA256 = 3;
+  HASH_ALGORITHM_SHA512 = 4;
+  HASH_ALGORITHM_BLAKE3 = 5;
+}
+
+// Content-addressing method for a store object.
+enum ContentAddressMethod {
+  CONTENT_ADDRESS_METHOD_UNSPECIFIED = 0;
+  // Raw bytes of a single regular file.
+  CONTENT_ADDRESS_METHOD_FLAT = 1;
+  // Nix Archive (NAR) serialization of a file system object.
+  CONTENT_ADDRESS_METHOD_NIX_ARCHIVE = 2;
+  // Raw bytes of a text store object with explicit references, such as
+  // `builtins.toFile` or a store derivation.
+  CONTENT_ADDRESS_METHOD_TEXT = 3;
+}
+
+// A raw cryptographic digest tagged with its algorithm.
+message Digest {
+  HashAlgorithm algorithm = 1;
+  // Raw digest bytes: 16 for MD5, 20 for SHA-1, 32 for SHA-256 and BLAKE3,
+  // and 64 for SHA-512.
+  bytes value = 2;
+}
+
+// A store path relative to the store's `store_dir`. Its base name is
+// `<nix32(digest)>-<name>`.
+message StorePath {
+  // Raw 20-byte compressed store path digest.
+  bytes digest = 1;
+  // Name component after the digest and `-`.
+  string name = 2;
+}
+
+// Nix Archive (NAR) digest and serialized size of a store object.
+message NarMetadata {
+  // Raw 32-byte SHA-256 digest of the NAR serialization.
+  bytes sha256 = 1;
+  // Exact byte length of the NAR serialization.
+  uint64 size_bytes = 2;
+}
+
+// A single non-executable regular file held in memory.
+message InlineContent {
+  bytes content = 1;
+}
+
+message StreamedContent {}
+
+// A file or directory on the local file system.
+message LocalPath {
+  // Absolute path. Uses raw OS path bytes on Unix and `/`-separated bytes on
+  // Windows.
+  bytes path = 1;
+  // Accepted entries when `path` is a filtered directory from `builtins.path`,
+  // `builtins.filterSource`, or a git worktree. Unset means the entire tree.
+  // Set and empty means an empty directory.
+  PathFilter filter = 2;
+}
+
+// Explicit set of accepted paths relative to a tree root.
+message PathFilter {
+  // `/`-separated relative paths, sorted in raw byte order. A directory entry
+  // names only the directory itself. Included children are listed separately.
+  repeated bytes paths = 1;
+}
+
+// Batched file system entries for a store object with `streamed` delivery.
+//
+// Entries arrive in canonical pre-order with directory children sorted by raw
+// byte name (the same order as NAR). A single-file or symlink object emits one
+// root entry with `path` unset. A directory object emits its root `directory`
+// entry with `path` unset, followed by descendants with `/`-separated paths
+// relative to the root.
+message TreeData {
+  // Handle of the preceding object header or source node.
+  uint32 handle = 1;
+  repeated TreeEntry entries = 2;
+}
+
+message TreeEntry {
+  oneof entry {
+    DirectoryEntry directory = 1;
+    SymlinkEntry symlink = 2;
+    FileEntry file = 3;
+    // Raw bytes of the immediately preceding `file` entry.
+    FileChunk file_chunk = 4;
+    // Marks the complete end of this object's entries.
+    TreeEnd end = 5;
+    // Discards a partially streamed object after a sender read error. The
+    // receiver must not accept or count the aborted object.
+    TreeAbort abort = 6;
+  }
+}
+
+message DirectoryEntry {
+  // `/`-separated path relative to the tree root. Unset for the root.
+  bytes path = 1;
+}
+
+message SymlinkEntry {
+  // `/`-separated path relative to the tree root. Unset for the root.
+  bytes path = 1;
+  // Raw symlink target bytes.
+  bytes target = 2;
+}
+
+message FileEntry {
+  // `/`-separated path relative to the tree root. Unset for the root.
+  bytes path = 1;
+  // Whether the file is executable. Producers always set this field.
+  bool executable = 2;
+  // Exact byte length. Followed by zero or more `file_chunk` entries whose
+  // lengths sum to `size_bytes`.
+  uint64 size_bytes = 3;
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message TreeEnd {}
+
+message TreeAbort {
+  string message = 1;
+}

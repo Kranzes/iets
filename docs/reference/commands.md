@@ -773,10 +773,10 @@ URL `user:password` (`https://` only), or `netrc-file` (`https://` only).
 Credentials are refused over cleartext `http://` and stripped from diagnostics.
 
 Before sending a derivation or source, iets offers its 20-byte store path digest
-in `OfferNodes`. Derivations omitted from `RequestNodes.missing_drv_digests` are
+in `OfferNodes`. Derivations omitted from `RequestNodes.missing_node_digests` are
 sent as `PrunedNode` stubs without walking their inputs. Missing sources are
 sent inline when small (up to 64 KiB) or streamed as batched typed file system
-entries (`SourceData`) in canonical sorted order. On `unix://`, a server may
+entries (`TreeData`) in canonical sorted order. On `unix://`, a server may
 instead request `local_hint` (`LocalPath` and optional `PathFilter`) for
 sources on the local file system.
 
@@ -792,7 +792,7 @@ store, and does not build derivations for Import From Derivation. It accepts
 `--show-input-drvs` because every `BuildNode` already carries `input_builds`,
 carries `--apply` in `TargetBinding.extra_value_json`, and refuses
 `--check-cache-status` and `--constituents`. A job with an `--apply` result
-near 4 MiB or larger is an error, because one message holds the whole result.
+near 16 MiB or larger is an error, because one message holds the whole result.
 A store path that only this result names is not sent. A
 tracing-cache hit replays the cached jobs and derivation/source tables in one
 `Submit` stream (no `run_id`, no workers) and negotiates `OfferNodes` against

@@ -1,6 +1,7 @@
 //! The upload plan: the closure of the root derivations, and the sources the daemon lacks
 //! hashed the way Nix addresses them.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash as Hashable;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use tempfile::TempPath;
 use crate::builtins::derivation::DrvInfo;
 use crate::error::{Error, Result};
 use crate::session;
-use crate::store::drv::Derivation;
+use crate::store::drv::{Derivation, DrvHash};
 use crate::store::hash::{self, Hash, HashAlgo, Hasher};
 use crate::store::nar::dump_string;
 use crate::store::narinfo::Fetched;
@@ -156,6 +157,11 @@ pub struct Plan {
     pub store_drvs: usize,
     /// Every path `builtins.fetchClosure` checked.
     pub fetched: HashMap<StorePath, Arc<Fetched>>,
+    /// Parsed derivations retained by the evaluator (`keep_drv`), so backends
+    /// that lower typed graphs skip re-parsing ATerm.
+    pub parsed: FxHashMap<StorePath, Arc<Derivation>>,
+    /// Cached `hashDerivationModulo` results from the evaluator, when known.
+    pub modulo: FxHashMap<StorePath, Arc<DrvHash>>,
 }
 
 /// The missing sources after `Plan::resolve`: what the client uploads and what it leaves to
@@ -328,6 +334,86 @@ impl Plan {
             answered,
             None,
             &|_| false,
+            &mut |paths, _| query(paths),
+        )
+    }
+
+    /// Like [`Self::query_missing`], for backends that never register `.drv`
+    /// files and instead prune a derivation once every declared output is
+    /// already present in the store. Sources reachable only beneath a pruned
+    /// derivation are neither queried nor returned.
+    pub fn query_missing_by_output<'a>(
+        &'a self,
+        roots: &[StorePath],
+        query: &mut dyn FnMut(&[StorePath]) -> Result<HashSet<String>>,
+    ) -> Result<HashSet<&'a StorePath>> {
+        let mut planned = HashMap::with_capacity(self.sources.len() + self.drvs.len());
+        planned.extend(self.sources.iter().map(|p| (p, None)));
+        let mut aterms: FxHashMap<&'a StorePath, &'a [u8]> = FxHashMap::default();
+        aterms.reserve(self.drvs.len());
+        for object in &self.drvs {
+            let p = object.store_path();
+            let refs = planned.entry(p).or_default();
+            if let Object::Drv {
+                aterm, references, ..
+            } = object
+            {
+                *refs = Some(references);
+                aterms.insert(p, aterm.as_slice());
+            }
+        }
+        let planned_path = |p: &StorePath| planned.get_key_value(p).map(|(&path, _)| path);
+        let outputs_cache: RefCell<FxHashMap<&'a StorePath, Option<Vec<StorePath>>>> =
+            RefCell::default();
+        let drv_outputs = |p: &'a StorePath| -> Option<Vec<StorePath>> {
+            if let Some(cached) = outputs_cache.borrow().get(p) {
+                return cached.clone();
+            }
+            let outs = (|| {
+                let owned;
+                let drv = match self.parsed.get(p) {
+                    Some(d) => d.as_ref(),
+                    None => {
+                        let aterm = *aterms.get(p)?;
+                        let name = Derivation::name_from_path(p).ok()?;
+                        owned = Derivation::parse(aterm, name).ok()?;
+                        &owned
+                    }
+                };
+                if drv.outputs.is_empty() {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(drv.outputs.len());
+                for (name, o) in &drv.outputs {
+                    out.push(o.path(&drv.name, name).ok()??);
+                }
+                Some(out)
+            })();
+            outputs_cache.borrow_mut().insert(p, outs.clone());
+            outs
+        };
+        let want = |p: &'a StorePath| {
+            if p.is_derivation() {
+                (p, drv_outputs(p).unwrap_or_default())
+            } else {
+                (p, vec![p.clone()])
+            }
+        };
+        let roots = roots.iter().filter_map(planned_path);
+        missing_top_down(
+            roots.map(want).collect(),
+            &|p| {
+                let refs = planned[p].or_else(|| self.origins.get(p)?.text_refs());
+                Ok(refs
+                    .into_iter()
+                    .flatten()
+                    .filter_map(planned_path)
+                    .map(want)
+                    .collect())
+            },
+            None,
+            None,
+            &|p| p.is_derivation() && drv_outputs(p).is_none(),
             &mut |paths, _| query(paths),
         )
     }
@@ -534,6 +620,7 @@ pub fn plan(roots: &[StorePath], inputs: Inputs<'_>) -> Result<Plan> {
             .collect(),
         store_drvs,
         fetched: inputs.fetched.clone(),
+        ..Plan::default()
     })
 }
 
@@ -624,6 +711,7 @@ mod tests {
             drvs: vec![b, a, root],
             store_drvs: 0,
             fetched: HashMap::new(),
+            ..Plan::default()
         }
     }
 

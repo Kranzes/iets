@@ -7,4 +7,6 @@ pub mod event;
 #[cfg_attr(target_os = "wasi", path = "grpc_none.rs")]
 pub mod grpc;
 pub mod plan;
+#[cfg_attr(target_os = "wasi", path = "rpc_none.rs")]
+pub mod rpc;
 pub mod worker;

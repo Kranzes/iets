@@ -24,8 +24,10 @@ use crate::remote::copy::{self, Copying};
 use crate::remote::event::Event;
 use crate::remote::grpc;
 use crate::remote::plan::{self, Object, Plan};
+use crate::remote::rpc;
 use crate::remote::worker::wire::{self, write_object};
 use crate::remote::worker::{Connection, Missing, Options, Stats, Transport, default_socket};
+use crate::store::drv::{Derivation, DrvHash};
 use crate::store::nar;
 use crate::store::narinfo::Fetched;
 use crate::store::path::StorePath;
@@ -83,6 +85,10 @@ impl Status {
 pub struct Drv {
     pub path: StorePath,
     pub aterm: Arc<Vec<u8>>,
+    /// Retained parsed derivation when the evaluator ran with `keep_drv`.
+    pub parsed: Option<Arc<Derivation>>,
+    /// Cached `hashDerivationModulo` from the evaluator, when known.
+    pub modulo: Option<Arc<DrvHash>>,
 }
 
 /// One ready set, plus the derivations behind it.
@@ -109,6 +115,13 @@ pub struct Phase {
 
 /// One transport, as the dispatcher uses it.
 pub trait Backend {
+    /// True when the backend does not register `.drv` files and prunes
+    /// derivations whose declared outputs are all already present in the store,
+    /// so sources reachable only beneath them need not be uploaded.
+    fn prunes_by_output(&self) -> bool {
+        false
+    }
+
     /// The subset of `paths` the store already has, by store path base name.
     fn query_valid(
         &mut self,
@@ -218,6 +231,9 @@ pub fn open(
 ) -> Result<Box<dyn Backend>> {
     if let Transport::Grpc(cfg) = transport {
         return grpc::open(cfg, options);
+    }
+    if let Transport::Rpc(cfg) = transport {
+        return rpc::open(cfg, options);
     }
     Ok(Box::new(Worker::open(transport, options, on_event)?))
 }
